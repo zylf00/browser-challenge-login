@@ -1,7 +1,7 @@
 ---
 name: browser-challenge-login
 description: "Use when Turnstile blocks a login that continues in-browser."
-version: 0.2.0
+version: 0.3.0
 author: Hermes Agent
 license: MIT
 platforms: [linux]
@@ -25,6 +25,8 @@ metadata:
 4. 续期类弹窗先读页面提示。站点明确说还没到窗口（`can't renew` / `renew-error`）时记成功并退出，不要重试点击。
 5. 把脚本放进青龙 `/ql/data/scripts/`，账号放环境变量，再用面板 API 建 cron。验证方式是跑一次任务并读 `/ql/data/log/<log_name>/` 最新日志。
 
+求解器仓库：`github.com/Sophomoresty/turnstile-bypass`。clone 后跑 `python3 scripts/install.py`（建 `.venv`、装 DrissionPage、打包 turnstilePatch 扩展的 zip、跑 preflight）；preflight 必须 `"ok": true` 且 `"methods.drissionpage": true` 才继续，`chrome not found` / `no DISPLAY` 先把对应问题修好。`CHROME_PATH` 指向 Chrome/Chromium。扩展是 MV3、`world: MAIN`、只匹配 `https://challenges.cloudflare.com/*`，只 patch `MouseEvent.screenX/Y`（CDP 点击会把它们变成 client 坐标），用 `add_extension` 加载，不要手动装。
+
 ## 方法 B（回退）：SeleniumBase UC + 干净代理节点
 
 只在方法 A 过不去时用（典型：widget 卡在 "Verifying..." 或点击后变红 "Verification failed"）。做法参考 zv201413/katabump、eooce/katabump-renew：SeleniumBase UC 模式（改过的 chromedriver，`navigator.webdriver=false`，页面看不出 CDP）+ PyAutoGUI 真实 X11 鼠标点击 + **干净出口 IP**。
@@ -45,6 +47,21 @@ metadata:
    登录后后续点击（续期等）继续留在同一个 `sb` 会话里做，不要新开 requests。
 4. 实测：KataBump 用 vless CF 节点后 `Turnstile 通过，token 773 字符`，整个登录+续期 35 秒完成；同一脚本直连则红字 `Verification failed`。
 5. 注意：`sb.execute_script()` 在 `uc_open_with_reconnect` 之后会返回 `None`（它转给另一个 CDP tab 的 evaluate），读 DOM 一律用 `sb.driver.execute_script("return ...")`；`find_element` 会等可见，读隐藏的 `cf-turnstile-response` 用 `driver.execute_script` 或 `driver.find_elements(By.CSS_SELECTOR, ...)`。
+
+## 方法 C（备选）：agent-browser-cli lane（solve.py 自带）
+
+前提：`agent-browser-cli` 和 Node 都在 `PATH`，并且那个 Chrome 已经加载 `turnstilePatch` 扩展；条件满足时 `solve.py` 会默认优先走这条 lane，否则自动退回 DrissionPage。强制走 DrissionPage 用 `TURNSTILE_PREFER_AB=0` 或 `--lane drission`。agent-browser 的 iframe 点击走 Chrome CDP 端口 **19221**，不要用 shim 端口 19222。
+
+## 方法 D（付费兜底）：YesCaptcha
+
+`solve.py --lane yescaptcha`，需要 `YESCAPTCHA_CLIENT_KEY` 加 sitekey。付费最后手段，能本地过就别开。
+
+## 不用试的
+
+- FlareSolverr **不适用**：它只给「Just a moment / 请稍候」interstitial 的 `cf_clearance`，解不了嵌在表单里的 Turnstile widget，别拿它当备选。
+- turnstile-bypass 的 `solve.py` 只针对两层：表单里的 Turnstile widget（成功 = token 长于 20 字符）和 interstitial 等待页（成功 = `kind` 为 `cf_clearance` 或 `cf_passed` 且 `clearanceLen` > 20，同一 tab 随后就是真站点）。它过不了 IP ban（1020）、rate limit（1015）、Bot Fight 拒绝、hCaptcha、reCAPTCHA；无头 Chrome 会被拒。
+
+以上 C/D/不用试 来自归档的老 skill `cloudflare-turnstile-login`（`/opt/data/skills/.archive/cloudflare-turnstile-login/SKILL.md`），本机未逐条实测，先当路线指引而不是已验证结论。
 
 ## 只取 Turnstile token 给 API 用（不登录）
 
