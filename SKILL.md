@@ -37,13 +37,15 @@ metadata:
    ```python
    from seleniumbase import SB
    with SB(uc=True, headless=False, binary_location="/usr/bin/chromium",
-           chromium_arg="--no-sandbox", proxy=proxy_url) as sb:
+           chromium_arg="--no-sandbox,--enable-unsafe-swiftshader", swiftshader=True,
+           extension_dir="/path/to/webglPatch", proxy=proxy_url) as sb:
        sb.uc_open_with_reconnect(url, reconnect_time=8)   # 断开驱动加载，避开检测
        time.sleep(6)
        sb.driver.execute_script(EXPAND_WIDGET_JS)        # 展开被 overflow 裁剪的 widget
        sb.uc_gui_click_captcha()                         # 真实鼠标点 checkbox
        token = sb.driver.execute_script("var i=document.querySelector('input[name=\"cf-turnstile-response\"]'); return i? i.value : ''")
    ```
+   没有 `extension_dir`（或扩展没注入到 iframe）就会 600010，见「无 GPU 容器」一节。
    登录后后续点击（续期等）继续留在同一个 `sb` 会话里做，不要新开 requests。
 4. 实测：KataBump 用 vless CF 节点后 `Turnstile 通过，token 773 字符`，整个登录+续期 35 秒完成；同一脚本直连则红字 `Verification failed`。
 5. 注意：`sb.execute_script()` 在 `uc_open_with_reconnect` 之后会返回 `None`（它转给另一个 CDP tab 的 evaluate），读 DOM 一律用 `sb.driver.execute_script("return ...")`；`find_element` 会等可见，读隐藏的 `cf-turnstile-response` 用 `driver.execute_script` 或 `driver.find_elements(By.CSS_SELECTOR, ...)`。
@@ -75,18 +77,20 @@ metadata:
 
 现成实现：`scripts/turnstile_token.py --url <站点页面> --sitekey <key>`，在 `xvfb-run -a` 下运行，stdout 只输出 token（日志走 stderr），调用方拿到后立即提交。脚本已带 WebGL 软件渲染参数，并在启动前打印 `webgl:` 探针结果。
 
-## 无 GPU 容器：Turnstile 600010 的根因
+## 无 GPU 容器：Turnstile 600010 的真正根因（WebGL renderer = SwiftShader）
 
-云服务器/青龙容器里 Chromium 没有 GPU，`canvas.getContext('webgl')` 直接失败，Turnstile 的 `error-callback` 立刻回 `600010`（generic challenge failure / bot behavior detected）。**换 IP、改 UA、改代理都没用**，必须先让 WebGL 可用：
+云服务器/青龙容器里 Chromium 没有 GPU，Turnstile 的 `error-callback` 回 `600010`（generic challenge failure / bot behavior detected），widget 卡在「正在验证…」或点击后反复重置。**换 IP、换节点、改 UA、改时区都没用**，是 WebGL 指纹问题，而且分两层：
 
-```python
-for arg in ("--enable-webgl", "--ignore-gpu-blocklist", "--enable-unsafe-swiftshader",
-            "--use-gl=angle", "--use-angle=gl"):
-    options.set_argument(arg)
-```
+1. 容器 Chromium 默认 `gl:false`（`canvas.getContext('webgl')` 返回 null）。加 `--enable-unsafe-swiftshader` 只能让 WebGL 可用。
+2. WebGL 可用之后 renderer 是 `ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (LLVM ...)), SwiftShader driver)`，Cloudflare 依然判机器人。**必须把 UNMASKED_VENDOR/RENDERER 伪装成正常显卡**。
 
-- 效果：`UNMASKED_RENDERER_WEBGL` 返回 `ANGLE (Mesa/X.org, llvmpipe ...)` 或 SwiftShader；先跑一句 WebGL 探针确认拿到 renderer，再去点复选框。
-- 验证过：同一 IP、同一 UA，不加这组参数持续 600010，加了之后十几秒出 730 字符 token。
+已验证的修复（SeleniumBase UC）：
+
+- 启动参数：`SB(uc=True, headless=False, swiftshader=True, chromium_arg="--no-sandbox,--enable-unsafe-swiftshader", extension_dir="<webglPatch 目录>")`。`swiftshader=True` 会加 `--use-gl=angle --use-angle=swiftshader-webgl`，`--enable-unsafe-swiftshader` 让 Chrome 137+ 真的启用软件 WebGL。
+- 扩展（`assets/webglPatch/`）：MV3，content script `world: "MAIN"`、`all_frames: true`、`run_at: "document_start"`、`matches: ["<all_urls>"]`，覆写 `WebGLRenderingContext` 和 `WebGL2RenderingContext` 的 `getParameter`：37445/7936 返回 `Google Inc. (Intel)`，37446/7937 返回 `ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6)`。
+- **必须用扩展注入，不要用 CDP `Page.addScriptToEvaluateOnNewDocument`**：Turnstile 的挑战页是跨域 OOPIF（challenges.cloudflare.com），CDP 注入进不去那个帧；`world: MAIN` 的扩展 content script 才会在 iframe 里执行。
+- 探针：页面里 `canvas.getContext('webgl')` 拿 `WEBGL_debug_renderer_info` 的 `UNMASKED_RENDERER_WEBGL`，返回伪装串才算生效。生效后第一次点击就出 token（实测 730~773 字符），机房 IP 直连或 CF WARP 节点都能过。
+- 反例：只加 `--enable-webgl --ignore-gpu-blocklist --enable-unsafe-swiftshader --use-gl=angle --use-angle=gl` 拿到 llvmpipe/SwiftShader 字符串仍会 600010；本机无 Mesa GLX，`--use-angle=gl` 甚至直接没 WebGL。别在这上面耗时间，直接上扩展伪装。
 - 出 token 后页面内直接 fetch 调 API，最省事也最不容易被风控。
 
 ## 页面内 fetch 调 API（保持浏览器指纹）
@@ -125,7 +129,7 @@ def page_api(page, method, path, body=None, timeout=45):
       sb.uc_gui_click_captcha()   # PyAutoGUI 真实 X11 鼠标点击
   ```
   UC 模式用改过的 chromedriver，页面 `navigator.webdriver=false`。详见上面「方法 B（回退）」，完整模板 `scripts/sb_uc_turnstile.py`。容器里先装齐依赖：`pip install seleniumbase`、`seleniumbase install chromedriver`（会下载匹配当前 Chromium 的驱动到 `/usr/bin/chromedriver`）、`apt-get install -y xdotool scrot x11-utils python3-tk`（`uc_gui_click_captcha` 走 PyAutoGUI，缺 tkinter 会直接退出）。仍用 `xvfb-run -a --server-args="-screen 0 1920x1080x24"` 包住进程。
-- 点击后变红 "Verification failed" 是 Cloudflare 的判定（出口 IP 信誉），不是点击坐标错了：机房 IP（如 Oracle/云厂商段）常被直接判失败。社区项目（zv201413/katabump、eooce/katabump-renew）的完整做法就是 UC 模式 + 真实点击 + **干净节点代理**（`HTTP_PROXY` 或 sing-box 拉起 `NODE_LINK` 节点）。换代理属于用户明确要求过的敏感动作，先问再动。
+- 点击后变红 "Verification failed" 或一直「正在验证…」：先在页面里查 WebGL renderer，容器里 9 成是 WebGL 缺失或 SwiftShader 指纹（见「无 GPU 容器」一节），修好后机房 IP、CF WARP 节点也能过；IP 信誉只是次要因素。不要把 600010 当成换节点的理由。
 - 代理求解器（Solver000 等）对这类站点可能直接报 `api.js 未加载`——是求解器那边的浏览器被站点 CSP/风控挡住，不是本地脚本参数问题；不要把同一个 sitekey 反复重试当排查。
 
 ## Pitfalls
@@ -134,7 +138,7 @@ def page_api(page, method, path, body=None, timeout=45):
 - UC 模式下 `uc_gui_click_captcha()` 前先把 widget 展开（JS 把祖先 overflow 设 visible、iframe 设 300x65），否则点击可能落在被裁剪的区域。
 - 站点把 Turnstile 放进前端页面，但后续 API 用 Python requests 发时，请求头和 TLS 指纹（HTTP/1.1 + OpenSSL JA3 vs 浏览器的 h2 + Chrome JA3，缺 sec-ch-ua / sec-fetch-* / accept-language）与真实浏览器明显不同。如果站点/CF 做风控，最稳的做法是让 API 也在同一个已过验证的页面里用 `fetch(..., {credentials:'include'})` 发（用 DrissionPage 写 `window.__res=null` 再轮询结果，避免等 Promise），这样 TLS、HTTP2、请求头、Cookie 全部和真实前端一致；HttpOnly 的 refresh cookie 用 `page.cookies()` 取。
 
-- 容器里 Turnstile 一直报 `600010`（generic challenge failure / bot behavior detected）时，先查 WebGL：无 GPU 的 Chromium 里 `canvas.getContext('webgl')` 拿不到 context，换 IP 或改 UA 都没用。给启动参数加 `--enable-webgl --ignore-gpu-blocklist --enable-unsafe-swiftshader --use-gl=angle --use-angle=gl`（Mesa llvmpipe 也行），WebGL 能返回 renderer 字符串后，再点复选框通常十几秒就出 token。
+- 容器里 Turnstile 一直报 `600010`（generic challenge failure / bot behavior detected）时，先查 WebGL 的 **renderer 字符串**，不只是有没有 WebGL：无 GPU 的 Chromium 默认 `getContext('webgl')` 返回 null；加了 `--enable-unsafe-swiftshader` 后 renderer 是 SwiftShader 仍会 600010。需要 `swiftshader=True` + `--enable-unsafe-swiftshader` + 用 `world: MAIN` 的扩展把 UNMASKED_RENDERER 改成正常显卡（`assets/webglPatch/`）。换 IP 或改 UA 都没用。
 - Turnstile token 单次有效：同一个页面连续做多个需要 token 的请求时，用 `turnstile.reset(widgetId)` 后重新点复选框等新 token，不要复用旧值。
 - New-API 系站点（`/api/status` 有 `turnstile_site_key`）的 `/api/verification`、`/api/user/register`、`/api/user/login` 都把 token 放在 `?turnstile=` 查询参数里（注册 body 里也带一份），一次注册要 2~3 个 token。
 
