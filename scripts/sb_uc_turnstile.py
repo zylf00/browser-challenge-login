@@ -3,7 +3,11 @@
 """方法 B（回退）：SeleniumBase UC + 真实鼠标点击 + 可选 sing-box 代理节点，过 Turnstile 取 token。
 
 方法 A（DrissionPage + turnstilePatch）卡在 "Verifying..." 或点击后红字
-"Verification failed"（出口 IP 信誉）时才用这个。stdout 只输出 token，日志走 stderr。
+"Verification failed" 时才用这个。stdout 只输出 token，日志走 stderr。
+
+600010 的根因通常是 WebGL：无 GPU 容器的 Chromium 默认没有 WebGL，开 swiftshader 后
+renderer 又是 SwiftShader，Cloudflare 照样判机器人。脚本默认加载同目录 ../assets/webglPatch
+扩展把 UNMASKED_RENDERER 伪装成 Intel 显卡，并启用 --enable-unsafe-swiftshader。
 
 用法：
   xvfb-run -a --server-args="-screen 0 1920x1080x24" python3 sb_uc_turnstile.py \
@@ -26,6 +30,7 @@ import time
 import urllib.parse
 
 DEFAULT_SING_BOX = "/ql/data/scripts/katabump_assets/sing-box"
+DEFAULT_EXT_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "webglPatch"))
 
 _EXPAND_JS = """
 var ts = document.querySelector('input[name="cf-turnstile-response"]');
@@ -138,14 +143,22 @@ def main():
     ap.add_argument("--sing-box", default=DEFAULT_SING_BOX)
     ap.add_argument("--timeout", type=float, default=40)
     ap.add_argument("--chrome", default="/usr/bin/chromium")
+    ap.add_argument("--ext-dir", default=DEFAULT_EXT_DIR, help="webglPatch 扩展目录")
     args = ap.parse_args()
     ensure_display()
+    os.environ.setdefault("TZ", "Asia/Shanghai")
+    if hasattr(time, "tzset"):
+        time.tzset()
 
     from seleniumbase import SB
     proxy, proc = start_proxy(args.proxy, args.node_link, args.sing_box)
     try:
         kwargs = {"uc": True, "headless": False,
-                  "binary_location": args.chrome, "chromium_arg": "--no-sandbox"}
+                  "binary_location": args.chrome,
+                  "chromium_arg": "--no-sandbox,--enable-unsafe-swiftshader",
+                  "swiftshader": True}
+        if args.ext_dir and os.path.isdir(args.ext_dir):
+            kwargs["extension_dir"] = args.ext_dir
         if proxy:
             kwargs["proxy"] = proxy
         with SB(**kwargs) as sb:
