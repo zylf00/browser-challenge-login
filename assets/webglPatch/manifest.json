@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "WebGL Fingerprint Patch",
+  "version": "1.0.0",
+  "description": "Expose a plausible GPU WebGL renderer instead of SwiftShader so Cloudflare Turnstile does not fail with 600010",
+  "content_scripts": [
+    {
+      "js": ["script.js"],
+      "matches": ["<all_urls>"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "world": "MAIN"
+    }
+  ]
+}
